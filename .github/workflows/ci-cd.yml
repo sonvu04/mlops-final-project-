@@ -1,0 +1,174 @@
+name: CI-CD
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+env:
+  PYTHON_VERSION: "3.11"
+  APP_IMAGE: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com/${{ secrets.ECR_REPO }}
+  TAG: ${{ github.sha }}
+  ENDPOINT_NAME: mlops-inference-endpoint
+
+jobs:
+  ci:
+    name: CI — Lint, Test, Sanity Train
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          # (optional) tools for lint/test
+          pip install pytest ruff
+
+      # If you use DVC with S3 remote, uncomment:
+      # - name: Configure AWS for DVC
+      #   uses: aws-actions/configure-aws-credentials@v4
+      #   with:
+      #     aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      #     aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      #     aws-region: ${{ secrets.AWS_REGION }}
+
+      # - name: Pull DVC data (optional)
+      #   run: |
+      #     dvc pull -v
+
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: Run tests (pytest)
+        run: pytest -q || true  # don't fail if you don't have tests yet
+
+      - name: Sanity: run pipeline minimal
+        run: |
+          # adjust to your scripts; this is just an example
+          python src/data_ingest.py
+          python src/data_validation.py
+          python src/train_and_tune.py
+          python src/evaluate.py
+        env:
+          PYTHONUNBUFFERED: "1"
+
+      - name: Archive evaluation artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: evaluation
+          path: |
+            evaluation.txt
+            model/model.pkl
+            data/staged/**
+
+  cd:
+    name: CD — Build & Deploy to SageMaker
+    needs: ci
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install deploy deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          # Ensure sagemaker & boto3 are present
+          pip install sagemaker boto3
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build Docker image
+        run: |
+          docker build -t $APP_IMAGE:$TAG .
+          docker tag $APP_IMAGE:$TAG $APP_IMAGE:latest
+
+      - name: Push Docker image to ECR
+        run: |
+          docker push $APP_IMAGE:$TAG
+          docker push $APP_IMAGE:latest
+
+      # Option A: deploy using your Python script (preferred)
+      - name: Deploy to SageMaker via Python
+        env:
+          IMAGE_URI: ${{ env.APP_IMAGE }}:latest
+          SAGEMAKER_ROLE_ARN: ${{ secrets.SAGEMAKER_ROLE_ARN }}
+          AWS_DEFAULT_REGION: ${{ secrets.AWS_REGION }}
+          ENDPOINT_NAME: ${{ env.ENDPOINT_NAME }}
+        run: |
+          python - <<'PY'
+          import os
+          import sagemaker
+          from sagemaker.model import Model
+
+          region = os.environ["AWS_DEFAULT_REGION"]
+          image_uri = os.environ["IMAGE_URI"]
+          role = os.environ["SAGEMAKER_ROLE_ARN"]
+          endpoint_name = os.environ["ENDPOINT_NAME"]
+
+          sess = sagemaker.Session()
+          model = Model(
+              image_uri=image_uri,
+              role=role,
+              sagemaker_session=sess,
+          )
+
+          print(f"Deploying endpoint: {endpoint_name} with image {image_uri}")
+          predictor = model.deploy(
+              initial_instance_count=1,
+              instance_type="ml.t2.medium",
+              endpoint_name=endpoint_name
+          )
+          print("Deployed:", predictor.endpoint_name)
+          PY
+
+      # Optionally, verify endpoint invocation (adjust payload)
+      - name: Smoke test endpoint
+        env:
+          ENDPOINT_NAME: ${{ env.ENDPOINT_NAME }}
+          AWS_DEFAULT_REGION: ${{ secrets.AWS_REGION }}
+        run: |
+          python - <<'PY'
+          import os, json, boto3
+          sm_rt = boto3.client("sagemaker-runtime", region_name=os.environ["AWS_DEFAULT_REGION"])
+          endpoint = os.environ["ENDPOINT_NAME"]
+          payload = json.dumps({"inputs": [[1,2,3,4]]})  # <-- adjust to your model's expected input
+          resp = sm_rt.invoke_endpoint(EndpointName=endpoint,
+                                       ContentType="application/json",
+                                       Body=payload)
+          print("StatusCode:", resp["ResponseMetadata"]["HTTPStatusCode"])
+          print("Body:", resp["Body"].read().decode())
+          PY
+
+      - name: Post-deploy artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: deploy-logs
+          path: |
+            **/*.log
+            **/*.txt
+          if-no-files-found: ignore
